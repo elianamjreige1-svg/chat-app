@@ -1,24 +1,21 @@
+
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
-const fs = require("fs");
 const multer = require("multer");
 const cloudinary = require("cloudinary").v2;
-const util = require("util");
-const mysql = require('mysql2');
+const { Pool } = require("pg");
+
 const app = express();
 const server = http.createServer(app);
+
 const io = new Server(server, {
   cors: {
     origin: "*"
   }
 });
 
-
-
-//const query = util.promisify(pool.query).bind(pool);
-
-// 🌟 Cloudinary configuration
+// ================= CLOUDINARY =================
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -26,55 +23,71 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
 
-// Middleware
+// ================= MIDDLEWARE =================
+
 app.use(express.json());
 app.use(express.static("public2"));
 
-const pool = mysql.createPool({
+// ================= POSTGRESQL =================
+
+const pool = new Pool({
   host: process.env.DB_HOST,
   user: process.env.DB_USER,
   password: process.env.DB_PASS,
   database: process.env.DB_NAME,
   port: Number(process.env.DB_PORT),
-  ssl: { rejectUnauthorized: false }
-}).promise();
-
-pool.on('error', (err) => {
-  console.error(" Pool Error:", err);
+  ssl: {
+    rejectUnauthorized: false
+  }
 });
 
-//const query = util.promisify(pool.query).bind(pool);
-// Multer: memory storage for Render
-const upload = multer({ storage: multer.memoryStorage() });
+pool.on("error", (err) => {
+  console.error("PostgreSQL Pool Error:", err);
+});
 
-// Users storage
+// ================= UPLOAD =================
+
+const upload = multer({
+  storage: multer.memoryStorage()
+});
+
+// ================= USERS STORAGE =================
+
 const users2 = {}; // socket.id -> { username, color }
 
-// Utility: generate random color
+// ================= RANDOM COLOR =================
+
 function getRandomColor(existingColors = []) {
   let color;
+
   do {
     const r = Math.floor(Math.random() * 156 + 100);
     const g = Math.floor(Math.random() * 156 + 100);
     const b = Math.floor(Math.random() * 156 + 100);
+
     color = `rgb(${r},${g},${b})`;
+
   } while (existingColors.includes(color));
+
   return color;
 }
 
-// Helper: handle uploads (memory storage)
+// ================= UPLOAD HELPER =================
+
 async function handleUpload(req, res, resourceType, socketEvent, fileField) {
   try {
     const socketId = req.body.socketId;
+
     if (!req.file || !socketId || !users2[socketId]) {
       return res.status(400).send("Invalid data");
     }
 
-    // Upload buffer to Cloudinary
     const buffer = req.file.buffer;
-    
-   const uploadStream = cloudinary.uploader.upload_stream(
-      { resource_type: resourceType },
+
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        resource_type: resourceType
+      },
       (err, result) => {
         if (err) {
           console.error(err);
@@ -82,6 +95,7 @@ async function handleUpload(req, res, resourceType, socketEvent, fileField) {
         }
 
         const user = users2[socketId];
+
         const key =
           socketEvent.includes("voice")
             ? "audio"
@@ -89,26 +103,28 @@ async function handleUpload(req, res, resourceType, socketEvent, fileField) {
             ? "image"
             : "video";
 
-        // Emit to all clients
         io.emit(socketEvent, {
           username: user.username,
           [key]: result.secure_url,
           color: user.color
         });
 
-        // Send URL back to uploader
-        res.send({ url: result.secure_url });
+        res.send({
+          url: result.secure_url
+        });
       }
     );
 
     uploadStream.end(buffer);
+
   } catch (err) {
     console.error(err);
     res.status(500).send("Upload error");
   }
 }
 
-// Upload routes
+// ================= UPLOAD ROUTES =================
+
 app.post("/upload-voice", upload.single("audio"), (req, res) =>
   handleUpload(req, res, "video", "voice message", "audio")
 );
@@ -121,75 +137,25 @@ app.post("/upload-video", upload.single("video"), (req, res) =>
   handleUpload(req, res, "video", "video message", "video")
 );
 
-// Socket.io
+// ================= SOCKET.IO =================
+
 io.on("connection", (socket) => {
   let hasUsername = false;
 
   socket.emit("update users", Object.values(users2));
 
   socket.on("set username", async (newName) => {
-  if (!newName) return;
-  const name = newName.trim().toLowerCase();
-
-  try {
-
-   const [rows] = await pool.query(
-  "SELECT username FROM users WHERE username = ?",
-  [name]
-);
-
-if (rows.length === 0) {
-  socket.emit("username is not registered");
-  return;
-}
-
-    const existingUsernames = Object.values(users2).map((u) =>
-      u.username.toLowerCase()
-    );
-
-    if (existingUsernames.includes(name)) {
-      socket.emit("username exists");
-      return;
-    }
-
-    const existingColors = Object.values(users2).map((u) => u.color);
-
-    users2[socket.id] = {
-      username: newName,
-      color: getRandomColor(existingColors)
-    };
-
-    hasUsername = true;
-
-    io.emit("system message", `${newName} has joined the chat`);
-    io.emit("update users", Object.values(users2));
-    socket.emit("enable chat");
-
-  } catch (err) {
-    console.error("Database error:", err);
-    socket.emit("server error");
-  }
-});
-  
- 
-/*
-  socket.on("set username", (newName) => {
     if (!newName) return;
+
     const name = newName.trim().toLowerCase();
 
-    fs.readFile("users.txt", "utf8", (err, data) => {
-      if (err) {
-        console.error("Error reading users.txt:", err);
-        socket.emit("server error");
-        return;
-      }
+    try {
+      const result = await pool.query(
+        "SELECT username FROM users WHERE username = $1",
+        [name]
+      );
 
-      const usernamesArray = data
-        .split("\n")
-        .map((u) => u.trim().toLowerCase())
-        .filter((u) => u);
-
-      if (!usernamesArray.includes(name)) {
+      if (result.rows.length === 0) {
         socket.emit("username is not registered");
         return;
       }
@@ -197,6 +163,7 @@ if (rows.length === 0) {
       const existingUsernames = Object.values(users2).map((u) =>
         u.username.toLowerCase()
       );
+
       if (existingUsernames.includes(name)) {
         socket.emit("username exists");
         return;
@@ -214,25 +181,41 @@ if (rows.length === 0) {
       io.emit("system message", `${newName} has joined the chat`);
       io.emit("update users", Object.values(users2));
       socket.emit("enable chat");
-    });
+
+    } catch (err) {
+      console.error("Database error:", err);
+      socket.emit("server error");
+    }
   });
-*/
+
   socket.on("chat message", (msg) => {
     if (!hasUsername) return;
+
     const user = users2[socket.id];
-    io.emit("chat message", { username: user.username, msg, color: user.color });
+
+    io.emit("chat message", {
+      username: user.username,
+      msg,
+      color: user.color
+    });
   });
 
   socket.on("disconnect", () => {
     if (hasUsername) {
       const username = users2[socket.id].username;
+
       delete users2[socket.id];
+
       io.emit("system message", `${username} has left the chat`);
       io.emit("update users", Object.values(users2));
     }
   });
 });
 
-// Server
+// ================= SERVER =================
+
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log("Server running on port " + PORT));
+
+server.listen(PORT, () => {
+  console.log("Server running on port " + PORT);
+});
